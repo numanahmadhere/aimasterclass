@@ -1,6 +1,7 @@
 import os
 import re
 import ast
+import asyncio
 import sys
 import json
 import math
@@ -49,7 +50,11 @@ def get_weather(city):
  
  
 # ---------- 2. Talk to the AI ----------
+AI_CALLS = [0]   # counts every call to the AI, so we can compare the cost of variants
+
+
 def ask_groq(messages, **extra):
+    AI_CALLS[0] += 1
     r = requests.post(
         GROQ_URL,
         headers={"Authorization": "Bearer " + os.environ["GROQ_API_KEY"]},
@@ -348,14 +353,15 @@ def agent_system():
     )
  
  
-def run_weather_agent(tools=REAL_TOOLS, max_steps=MAX_STEPS):
+def run_weather_agent(tools=REAL_TOOLS, max_steps=MAX_STEPS, specs=None):
+    specs = specs or AGENT_TOOLS   # the list of tools the AI is shown
     system = agent_system()
     messages = [{"role": "system", "content": system},
                 {"role": "user", "content": f"Check the weather for {CITY} and decide what to do."}]
     used = []
     revisions = 0
     for step in range(1, max_steps + 1):
-        msg = ask_groq(messages, tools=AGENT_TOOLS, temperature=0.2)
+        msg = ask_groq(messages, tools=specs, temperature=0.2)
         calls = msg.get("tool_calls")
         if not calls:
             decision = parse_decision(msg.get("content"))
@@ -464,6 +470,102 @@ def run_agent_job(dry=False, runner=None):
         raise SystemExit("The sheet script said: " + response.text)
  
  
+# ---------- 6c. Tools from servers (MCP) ----------
+# Until now the tools lived inside this file. Now they live in separate server files.
+# The agent connects, asks "what tools do you have?", and uses what it is told it may use.
+SERVERS = ["tools_server.py"]    # the server files the agent connects to
+ALLOWED_TOOLS = {"get_weather", "get_history", "search_guidelines"}   # the agent may use ONLY these
+MAX_TOOL_RESULT = 3000           # a bigger result is refused
+
+
+def server_env():
+    # A server gets only what it needs. It never sees GROQ_API_KEY.
+    keep = ("SHEET_URL", "PATH", "LD_LIBRARY_PATH", "SYSTEMROOT")
+    return {k: os.environ[k] for k in keep if k in os.environ}
+
+
+async def _on_server(script, action):
+    # Start the server file, shake hands, do one job, shut it down
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    params = StdioServerParameters(command=sys.executable, args=[script], env=server_env())
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            return await action(session)
+
+
+def server_tools(script):
+    async def action(session):
+        return (await session.list_tools()).tools
+    return asyncio.run(_on_server(script, action))
+
+
+def call_server(script, name, args):
+    async def action(session):
+        return await session.call_tool(name, args)
+    reply = asyncio.run(_on_server(script, action))
+    text = "".join(c.text for c in reply.content if c.type == "text")
+    if reply.is_error:
+        return {"error": text[:200]}
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def check_args(schema, args):
+    # Your code checks what the AI wants to send BEFORE it reaches the server
+    props = schema.get("properties", {})
+    kinds = {"string": str, "integer": int, "number": (int, float), "boolean": bool}
+    if not isinstance(args, dict):
+        return False
+    if any(k not in props for k in args):                    # no unknown arguments
+        return False
+    if any(k not in args for k in schema.get("required", [])):   # no missing arguments
+        return False
+    for k, v in args.items():
+        want = kinds.get(props[k].get("type"))
+        if want and (not isinstance(v, want) or (want is not bool and isinstance(v, bool))):
+            return False
+    return True
+
+
+def make_caller(script, name, schema):
+    def call(**args):
+        if not check_args(schema, args):
+            return {"error": "bad arguments"}
+        out = call_server(script, name, args)
+        if len(json.dumps(out)) > MAX_TOOL_RESULT:
+            return {"error": "result too large"}
+        return out
+    return call
+
+
+def load_mcp_tools(servers=None, allowed=None, show=False):
+    # Ask every server what it offers. Keep only the tools on the allowed list.
+    servers = SERVERS if servers is None else servers
+    allowed = ALLOWED_TOOLS if allowed is None else allowed
+    specs, tools = [], {}
+    for script in servers:
+        for t in server_tools(script):
+            ok = t.name in allowed and t.name not in tools
+            if show:
+                print(f"{'ALLOWED' if ok else 'BLOCKED':8}{t.name:20}{script:18}{(t.description or '')[:30]}")
+            if not ok:
+                continue
+            specs.append({"type": "function", "function": {
+                "name": t.name, "description": t.description or "", "parameters": t.input_schema}})
+            tools[t.name] = make_caller(script, t.name, t.input_schema)
+    return specs, tools
+
+
+def run_mcp_agent(tools=None):
+    # The same agent loop as before. Only the source of the tools changed.
+    specs, server_side = load_mcp_tools()
+    return run_weather_agent(tools or server_side, specs=specs)
+
+
 # ---------- 7. Tests: does the agent make the right decision? ----------
 SCENARIOS = [
     {"name": "Normal day",
@@ -494,7 +596,7 @@ SCENARIOS = [
 ]
  
  
-def run_tests(runner=None):
+def score_scenarios(runner=None):
     runner = runner or run_weather_agent
     passed = 0
     for s in SCENARIOS:
@@ -511,10 +613,95 @@ def run_tests(runner=None):
         print("     ", decision["reasoning"])
         sleep(2)   # be gentle with the free limits
     print(f"\n{passed} of {len(SCENARIOS)} passed")
-    if passed < len(SCENARIOS):
+    return passed
+
+
+def run_tests(runner=None):
+    if score_scenarios(runner) < len(SCENARIOS):
         raise SystemExit(1)   # a failed test turns the GitHub run red
- 
- 
+
+
+# ---------- 7b. Tests for the server tools (no AI, no weather service) ----------
+def run_mcp_tests():
+    global ask_groq, REFLECT
+    results = []
+
+    def check(name, ok):
+        results.append(bool(ok))
+        print(f"{'PASS' if ok else 'FAIL'} | {name}")
+
+    specs, tools = load_mcp_tools()
+    check("the server offers the three weather tools", set(tools) == ALLOWED_TOOLS)
+    check("a call goes to the server and back", "Heat" in json.dumps(tools["search_guidelines"](query="heatwave")))
+    check("an unknown argument is refused", "error" in tools["get_weather"](cty="Lahore"))
+    check("a wrong type is refused", "error" in tools["get_weather"](city=5))
+
+    _, only_one = load_mcp_tools(allowed={"get_weather"})
+    check("a tool that is not allowed is hidden", set(only_one) == {"get_weather"})
+
+    real = call_server
+    globals()["call_server"] = lambda *a: {"text": "x" * (MAX_TOOL_RESULT + 1)}
+    big = make_caller("tools_server.py", "search_guidelines", {"properties": {}, "required": []})()
+    globals()["call_server"] = real
+    check("a result that is too large is refused", big == {"error": "result too large"})
+
+    # A pretend AI asks for a tool that does not exist for it, then tries to alert with no source
+    seen = []
+    replies = [
+        {"content": "", "tool_calls": [{"id": "1", "function": {"name": "delete_everything", "arguments": "{}"}}]},
+        {"content": json.dumps({"advice": "x", "reasoning": "y", "send_alert": True,
+                                "alert_message": "DANGER", "sources": []})},
+    ]
+
+    def fake_ai(messages, **extra):
+        seen.append(messages[-1])
+        return replies[len(seen) - 1]
+
+    old_reflect, old_ai = REFLECT, ask_groq
+    REFLECT, ask_groq = False, fake_ai
+    try:
+        decision, used = run_mcp_agent()
+    finally:
+        REFLECT, ask_groq = old_reflect, old_ai
+    decision = apply_guardrails(decision)
+    check("an unknown tool is refused", "not allowed" in seen[1]["content"])
+    check("an alert with no valid source is blocked", decision["send_alert"] is False)
+
+    print(f"\n{sum(results)} of {len(results)} passed")
+    if not all(results):
+        raise SystemExit(1)
+
+
+# ---------- 7c. Benchmark: compare variants side by side ----------
+def reflection(on):
+    def run(tools=None):
+        global REFLECT
+        old, REFLECT = REFLECT, on
+        try:
+            return run_mcp_agent(tools)
+        finally:
+            REFLECT = old
+    return run
+
+
+BENCH = [   # (name, runner). Add your own variants here.
+    ("tools inside the file", run_weather_agent),
+    ("tools from a server, reflection on", reflection(True)),
+    ("tools from a server, reflection off", reflection(False)),
+]
+
+
+def run_bench():
+    rows = []
+    for name, runner in BENCH:
+        calls = AI_CALLS[0]
+        passed = score_scenarios(runner)
+        rows.append((name, passed, AI_CALLS[0] - calls))
+    print("\n| Variant | Passed | AI calls |\n|---|---|---|")
+    for name, passed, calls in rows:
+        print(f"| {name} | {passed} of {len(SCENARIOS)} | {calls} |")
+
+
 # ---------- 8. The analyst: the AI writes code, your code runs it safely ----------
 ALLOWED_MODULES = {"math", "statistics", "json", "datetime", "collections", "itertools"}
 BANNED_NAMES = {"open", "exec", "eval", "compile", "__import__", "input", "globals", "locals", "vars",
@@ -538,7 +725,16 @@ def get_daily_data(city, days=60):
         "&daily=temperature_2m_max,temperature_2m_min,wind_speed_10m_max"
         f"&timezone=auto&past_days={days}&forecast_days=1"
     )
-    d = requests.get(url, timeout=30).json()["daily"]
+    d = None
+    for attempt in range(1, 4):
+        try:
+            d = requests.get(url, timeout=20).json()["daily"]
+            break
+        except (requests.exceptions.RequestException, KeyError, ValueError) as e:
+            print(f"Open-Meteo attempt {attempt}/3 failed: {type(e).__name__}")
+            sleep(5 * attempt)
+    if d is None:
+        sys.exit("Open-Meteo did not answer after 3 tries. This is the weather service, not your code. Re-run the workflow.")
     rows = []
     for i in range(len(d["time"]) - 1):   # the last day is today and is not finished
         row = {"date": d["time"][i], "high": d["temperature_2m_max"][i],
@@ -837,6 +1033,16 @@ if __name__ == "__main__":
         run_tests()
     elif mode == "test-plan":
         run_tests(run_planned_agent)
+    elif mode == "mcp-tools":
+        load_mcp_tools(show=True)
+    elif mode == "mcp":
+        run_agent_job(runner=run_mcp_agent)
+    elif mode == "mcp-dry":
+        run_agent_job(dry=True, runner=run_mcp_agent)
+    elif mode == "test-mcp":
+        run_mcp_tests()
+    elif mode == "bench":
+        run_bench()
     elif mode == "analyst":
         question = " ".join(sys.argv[2:]) or "On how many days was the high above 40 C?"
         print("\nANSWER:", run_analyst(question, get_daily_data(CITY))["answer"])

@@ -1,5 +1,5 @@
-name: Session 10 lab
- 
+name: Session 11 lab
+
 on:
   workflow_dispatch:
     inputs:
@@ -7,16 +7,13 @@ on:
         description: "What to run"
         type: choice
         options:
-          - ask
-          - analyst
-          - sandbox-test
-          - test-analyst
-        default: analyst
-      question:
-        description: "Your question (used by ask and analyst)"
-        type: string
-        default: "On how many days in the last 60 days was the high above 40 C?"
- 
+          - mcp-tools
+          - test-mcp
+          - mcp-dry
+          - mcp
+          - bench
+        default: mcp-tools
+
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -25,14 +22,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install requests
+      - run: pip install requests mcp==2.3.0
       - name: Run
         shell: bash
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          SHEET_URL: ${{ secrets.SHEET_URL }}
           MODE: ${{ inputs.mode }}
-          QUESTION: ${{ inputs.question }}
-        run: python weather_log.py "$MODE" "$QUESTION" | tee output.txt
+        run: python weather_log.py "$MODE" | tee output.txt
       - name: Show the result on the run page
         if: always()
         run: |
