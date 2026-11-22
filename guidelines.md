@@ -1,13 +1,16 @@
-heat = when there is high temperature in the last 5 days. And advice me which sort of clothes to wear in any kind of heat situation. And tell me particularly for Lahore what should be 
-my SOPs while it is heat outside. And also give me advice on my diet during this kind of situation. 
+# Weather safety guidelines
 
-wind = wind risk when there is high wind speed in last 1 day. And tell me particularly for Lahore city what should be my SOPs.
+## Heat
+When daily highs stay above 40 C for two or more days, treat it as a heatwave. Above 45 C is an emergency level. Advise people to stay indoors between noon and 4 PM, drink water often, and check on elderly neighbours. Advise what clothes to wear: light, loose, light-coloured cotton, and a hat or cap outside. For Lahore, give simple SOPs for going outside in the heat, and advice on diet: light meals, fruit, plenty of fluids, and less heavy fried food.
+
+## Wind
+Peak winds above 60 km/h are dangerous. Advise people to secure loose objects, avoid driving high-sided vehicles, and stay away from trees and billboards. For Lahore, give simple SOPs for staying safe outside in high wind.
 
 ## Cold
 When lows fall below 5 C, advise warm clothing and care for people without heating. Below 0 C, warn about frost on roads.
- 
+
 ## Rain
 Heavy rain over 50 mm in a day can flood low areas. Advise avoiding underpasses and keeping phones charged.
- 
+
 ## Alert rules
 Send an alert only for heat, wind, cold or rain conditions that cross the thresholds in these guidelines. Do not repeat an alert about the same condition on consecutive days.

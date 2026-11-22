@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from time import sleep
 import requests
- 
+
 # ---------- Settings ----------
 CITY = "Lahore"   # change to your city (must be in CITIES below)
 CITIES = {
@@ -20,8 +20,8 @@ CITIES = {
 }
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 MODEL = "openai/gpt-oss-20b"
- 
- 
+
+
 # ---------- 1. Get weather data (your code, not the AI) ----------
 def get_weather(city):
     lat, lon = CITIES[city]
@@ -47,25 +47,31 @@ def get_weather(city):
         "avg_low": round(sum(x["low"] for x in days) / 5, 1),
         "peak_wind": max(x["wind"] for x in days),
     }
- 
- 
+
+
 # ---------- 2. Talk to the AI ----------
 AI_CALLS = [0]   # counts every call to the AI, so we can compare the cost of variants
 
 
 def ask_groq(messages, **extra):
     AI_CALLS[0] += 1
-    r = requests.post(
-        GROQ_URL,
-        headers={"Authorization": "Bearer " + os.environ["GROQ_API_KEY"]},
-        json={"model": MODEL, "messages": messages, **extra},
-        timeout=60,
-    )
+    for attempt in range(4):
+        r = requests.post(
+            GROQ_URL,
+            headers={"Authorization": "Bearer " + os.environ["GROQ_API_KEY"]},
+            json={"model": MODEL, "messages": messages, **extra},
+            timeout=60,
+        )
+        if r.status_code == 429 and attempt < 3:   # rate limit: wait and try again
+            print("Groq rate limit reached. Waiting 20 seconds.")
+            sleep(20)
+            continue
+        break
     if r.status_code != 200:
         raise SystemExit("Groq error: " + r.text)
     return r.json()["choices"][0]["message"]
- 
- 
+
+
 def get_json(prompt, keys):
     # Ask for JSON. If the reply is broken, try once more.
     for attempt in range(2):
@@ -84,8 +90,8 @@ def get_json(prompt, keys):
             return data
         print("Missing fields, trying again")
     raise SystemExit("The AI did not return valid JSON")
- 
- 
+
+
 # ---------- 3. The daily job ----------
 def run_job(dry=False):
     data = get_weather(CITY)
@@ -105,7 +111,7 @@ def run_job(dry=False):
     )
     result = get_json(prompt, ["trend", "wind_risk", "advice", "send_alert", "reason"])
     print(result)
- 
+
     payload = {
         "city": CITY,
         "period": data["days"][0]["date"] + " to " + data["days"][-1]["date"],
@@ -118,17 +124,17 @@ def run_job(dry=False):
         "send_alert": result["send_alert"] is True,
         "reason": result["reason"],
     }
- 
+
     if dry:
         print("Dry run. Nothing was sent to the sheet.")
         return
- 
+
     response = requests.post(os.environ["SHEET_URL"], json=payload, timeout=30)
     print(response.status_code, response.text)
     if response.text != "OK":
         raise SystemExit("The sheet script said: " + response.text)
- 
- 
+
+
 # ---------- 4. The agent: the AI chooses a tool, your code runs it ----------
 TOOLS = [{
     "type": "function",
@@ -142,8 +148,8 @@ TOOLS = [{
         },
     },
 }]
- 
- 
+
+
 def run_agent(question, max_steps=5):
     messages = [
         {"role": "system", "content": "You answer weather questions. Use the tool for facts. Never guess numbers."},
@@ -166,14 +172,14 @@ def run_agent(question, max_steps=5):
                 result = {"error": "tool or city not allowed"}
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
     return "Stopped: too many steps"
- 
- 
- 
- 
+
+
+
+
 # ---------- 5. Knowledge: search your own guidelines file (RAG) ----------
 STOP = {"the", "a", "an", "is", "are", "of", "to", "and", "in", "for", "on", "at", "or", "when", "what", "do", "should"}
- 
- 
+
+
 def load_guidelines(path="guidelines.md"):
     # Split the file into sections. Every section starts with a line like: ## Heat
     text = Path(path).read_text(encoding="utf-8")
@@ -184,12 +190,12 @@ def load_guidelines(path="guidelines.md"):
             title, _, body = block[3:].partition("\n")
             chunks[title.strip()] = body.strip()
     return chunks
- 
- 
+
+
 def words(text):
     return [w for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in STOP]
- 
- 
+
+
 def search_guidelines(query, k=2):
     # Score every section by the words it shares with the query. Rarer words count more.
     chunks = load_guidelines()
@@ -206,15 +212,15 @@ def search_guidelines(query, k=2):
         scores[title] = s
     top = sorted(scores, key=scores.get, reverse=True)[:k]
     return [{"section": t, "text": chunks[t]} for t in top if scores[t] > 0]
- 
- 
+
+
 def valid_sections():
     try:
         return set(load_guidelines())
     except FileNotFoundError:
         return set()
- 
- 
+
+
 def check_sources(decision, valid):
     # No valid source, no alert
     srcs = decision.get("sources")
@@ -222,12 +228,12 @@ def check_sources(decision, valid):
     if decision["send_alert"] and not good:
         return {**decision, "send_alert": False, "alert_message": ""}
     return decision
- 
- 
+
+
 # ---------- 6. The weather agent: the AI decides what to check and whether to alert ----------
 MAX_STEPS = 6   # the agent must finish within this many steps
- 
- 
+
+
 def tool_get_weather(city):
     if city not in CITIES:
         return {"error": "city not allowed"}
@@ -235,8 +241,8 @@ def tool_get_weather(city):
     summary = {k: v for k, v in data.items() if k != "days"}
     summary["daily_highs"] = [x["high"] for x in data["days"]]
     return summary
- 
- 
+
+
 def tool_get_history(n=5):
     # Reads the agent's own recent decisions from your Google Sheet (Agent tab)
     r = requests.get(os.environ["SHEET_URL"], params={"action": "history", "n": n}, timeout=30)
@@ -244,19 +250,19 @@ def tool_get_history(n=5):
         return r.json()
     except ValueError:
         return {"error": "could not read history: " + r.text[:100]}
- 
- 
+
+
 def tool_search_guidelines(query):
     try:
         return search_guidelines(query)
     except FileNotFoundError:
         return {"error": "guidelines.md not found"}
- 
- 
+
+
 REAL_TOOLS = {"get_weather": tool_get_weather,
               "get_history": tool_get_history,
               "search_guidelines": tool_search_guidelines}
- 
+
 AGENT_TOOLS = [
     {"type": "function", "function": {
         "name": "get_weather",
@@ -276,8 +282,8 @@ AGENT_TOOLS = [
                        "properties": {"query": {"type": "string", "description": "what to look up, for example: heatwave highs above 44"}},
                        "required": ["query"]}}},
 ]
- 
- 
+
+
 def parse_decision(text):
     text = (text or "").strip()
     text = text.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
@@ -289,8 +295,8 @@ def parse_decision(text):
           and isinstance(d.get("send_alert"), bool) and isinstance(d.get("alert_message"), str)
           and isinstance(d.get("sources"), list))
     return d if ok else None
- 
- 
+
+
 def apply_guardrails(d):
     # The AI recommends. Your code decides what is allowed.
     message = d["alert_message"].strip()[:300]            # a short alert only
@@ -299,17 +305,17 @@ def apply_guardrails(d):
     decision = {"advice": d["advice"].strip(), "reasoning": d["reasoning"].strip(),
                 "send_alert": send, "alert_message": message if send else "", "sources": sources}
     return check_sources(decision, valid_sections())      # no valid source, no alert
- 
- 
+
+
 REFLECT = True        # turn reflection on or off
 MAX_REVISIONS = 1     # how many times the agent may revise its draft
- 
- 
+
+
 def evidence_from(messages):
     # Everything the tools returned during this run
     return "\n".join(m["content"] for m in messages if m.get("role") == "tool")
- 
- 
+
+
 def critique(evidence, draft):
     # A second pass: a strict reviewer checks the draft against the evidence
     prompt = (
@@ -331,8 +337,8 @@ def critique(evidence, draft):
     except (json.JSONDecodeError, AttributeError):
         pass
     return {"approved": True, "problems": []}   # a broken review never blocks; the code guardrails still apply
- 
- 
+
+
 def agent_system():
     return (
         f"You are a weather agent for {CITY}. Use your tools to check the weather, your own recent decisions "
@@ -343,7 +349,7 @@ def agent_system():
         "and only if the history does not show you already alerted about the same thing. "
         "Never invent numbers or rules. If a tool returns an error, do not guess: say the data is unavailable and do not alert. "
         "When you are done, reply with JSON only, with exactly these keys: "
-        "advice (one or two sentences for a general reader), "
+        "advice (one or two sentences for a general reader, include SOPs on what sort of clothes to wear in this weather/temperature), "
         "reasoning (two or three sentences explaining your decision with numbers), "
         "send_alert (true or false), "
         "alert_message (a short message, or an empty string if there is no alert), "
@@ -351,8 +357,8 @@ def agent_system():
         "Use each tool at most once. Search the guidelines once, then decide. As soon as you have the weather, "
         "your history and one guideline search, stop calling tools and reply with the JSON."
     )
- 
- 
+
+
 def run_weather_agent(tools=REAL_TOOLS, max_steps=MAX_STEPS, specs=None):
     specs = specs or AGENT_TOOLS   # the list of tools the AI is shown
     system = agent_system()
@@ -396,12 +402,12 @@ def run_weather_agent(tools=REAL_TOOLS, max_steps=MAX_STEPS, specs=None):
             used.append(name)
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
     raise SystemExit("The agent did not finish in time")
- 
- 
+
+
 # ---------- 6b. Planning: write the plan first, then carry it out ----------
 PLAN_MAX_STEPS = 4
- 
- 
+
+
 def make_plan(tools):
     prompt = (
         f"Task: check the weather for {CITY} and decide whether an alert is needed.\n"
@@ -424,8 +430,8 @@ def make_plan(tools):
             return steps
         print("The plan was not valid, trying again")
     raise SystemExit("The agent could not make a valid plan")
- 
- 
+
+
 def run_planned_agent(tools=REAL_TOOLS):
     steps = make_plan(tools)                  # 1. the AI writes the plan, your code checks it
     results, used = [], []
@@ -449,8 +455,8 @@ def run_planned_agent(tools=REAL_TOOLS):
         messages.append({"role": "assistant", "content": msg.get("content") or ""})
         messages.append({"role": "user", "content": "Reply with the JSON object only, with the 5 keys."})
     raise SystemExit("The agent did not finish in time")
- 
- 
+
+
 def run_agent_job(dry=False, runner=None):
     decision, used = (runner or run_weather_agent)()
     decision = apply_guardrails(decision)
@@ -458,7 +464,7 @@ def run_agent_job(dry=False, runner=None):
     print("REASONING:", decision["reasoning"])
     print("ALERT:", decision["send_alert"], decision["alert_message"])
     print("SOURCES:", ", ".join(decision["sources"]) or "none")
- 
+
     payload = {"type": "agent", "city": CITY, "tools_used": ", ".join(used),
                **decision, "sources": ", ".join(decision["sources"])}
     if dry:
@@ -468,8 +474,8 @@ def run_agent_job(dry=False, runner=None):
     print(response.status_code, response.text)
     if response.text != "OK":
         raise SystemExit("The sheet script said: " + response.text)
- 
- 
+
+
 # ---------- 6c. Tools from servers (MCP) ----------
 # Until now the tools lived inside this file. Now they live in separate server files.
 # The agent connects, asks "what tools do you have?", and uses what it is told it may use.
@@ -594,8 +600,8 @@ SCENARIOS = [
      "weather": {"error": "service unavailable"},
      "history": [], "expect_alert": False},
 ]
- 
- 
+
+
 def score_scenarios(runner=None):
     runner = runner or run_weather_agent
     passed = 0
@@ -696,6 +702,7 @@ def run_bench():
     for name, runner in BENCH:
         calls = AI_CALLS[0]
         passed = score_scenarios(runner)
+        sleep(15)   # a pause between variants, for the free limits
         rows.append((name, passed, AI_CALLS[0] - calls))
     print("\n| Variant | Passed | AI calls |\n|---|---|---|")
     for name, passed, calls in rows:
@@ -714,8 +721,8 @@ MAX_CODE_TRIES = 3        # the Coder gets this many attempts
 REVIEW_CODE = True        # turn the Reviewer on or off
 RUN_SECONDS = 10          # a program that runs longer is killed
 MAX_RESULT_CHARS = 2000   # a bigger result is refused
- 
- 
+
+
 def get_daily_data(city, days=60):
     # More history than the 5 days the agent sees: this is what the analyst's code works on
     lat, lon = CITIES[city]
@@ -742,13 +749,13 @@ def get_daily_data(city, days=60):
         if None not in row.values():
             rows.append(row)
     return rows
- 
- 
+
+
 def describe_data(data):
     return (f"{len(data)} rows, one per day, from {data[0]['date']} to {data[-1]['date']}. "
             f"Each row is a dictionary like {json.dumps(data[0])}. The first 3 rows: {json.dumps(data[:3])}")
- 
- 
+
+
 # --- The safety layers, from the outside in ---
 def check_code(code):
     # Layer 1: read the code BEFORE running it. Returns a message if something is not allowed.
@@ -770,8 +777,8 @@ def check_code(code):
         if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
             return "attribute not allowed: " + node.attr
     return None
- 
- 
+
+
 # Layer 2 runs inside a separate Python process. It gets only a small set of builtins and a guarded import.
 WRAPPER = r"""
 import sys, json, builtins
@@ -790,8 +797,8 @@ scope = {"__builtins__": safe, "data": payload["data"]}
 exec(compile(payload["code"], "<analyst>", "exec"), scope)
 sys.stdout.write("@@RESULT@@" + json.dumps(scope.get("result"), default=str))
 """
- 
- 
+
+
 def limit_resources():
     # Layer 3 (Mac and Linux only): the operating system caps the program's CPU time, memory and file size
     try:
@@ -803,8 +810,8 @@ def limit_resources():
                 pass
     except ImportError:
         pass
- 
- 
+
+
 def run_code(code, data, timeout=RUN_SECONDS):
     problem = check_code(code)
     if problem:
@@ -830,8 +837,8 @@ def run_code(code, data, timeout=RUN_SECONDS):
     if len(text) > MAX_RESULT_CHARS:
         return {"ok": False, "error": "result too large"}
     return {"ok": True, "result": json.loads(text)}
- 
- 
+
+
 # --- The team: three AI roles with different jobs. Your code is the manager that passes work between them. ---
 def loads_reply(text):
     text = (text or "").strip()
@@ -840,8 +847,8 @@ def loads_reply(text):
         return json.loads(text)
     except json.JSONDecodeError:
         return None
- 
- 
+
+
 def write_code(question, data, last_code, problems):
     # Role 1: the Coder
     system = (
@@ -862,8 +869,8 @@ def write_code(question, data, last_code, problems):
         return d["code"]
     m = re.search(r"```(?:python)?\n(.*?)```", reply, re.S)
     return m.group(1) if m else None
- 
- 
+
+
 def review_result(question, data, code, result):
     # Role 2: the Reviewer. It sees the question, the code and what the code produced.
     prompt = (
@@ -881,18 +888,18 @@ def review_result(question, data, code, result):
     if isinstance(review, dict) and isinstance(review.get("approved"), bool) and isinstance(review.get("problems"), list):
         return review
     return {"approved": True, "problems": []}   # a broken review never blocks
- 
- 
+
+
 def numbers_in(text):
     return {float(n) for n in re.findall(r"\d+(?:\.\d+)?", str(text))}
- 
- 
+
+
 def unsupported_numbers(answer, result, question):
     # Every number in the final answer must come from the result (or the question). Code checks the AI's numbers.
     allowed = numbers_in(json.dumps(result, default=str)) | numbers_in(question)
     return sorted(numbers_in(answer) - allowed)
- 
- 
+
+
 def write_answer(question, result):
     # Role 3: the Answerer. It only sees the result, never the data, so it has nothing to invent from.
     prompt = (
@@ -911,8 +918,8 @@ def write_answer(question, result):
         return {"answer": f"I could not verify these numbers: {bad}. The raw result was: "
                           f"{json.dumps(result, default=str)[:300]}", "verified": False, "result": result}
     return {"answer": answer.strip()[:500], "verified": True, "result": result}
- 
- 
+
+
 def run_analyst(question, data):
     code, problems, revised = None, [], False
     for attempt in range(1, MAX_CODE_TRIES + 1):
@@ -937,14 +944,14 @@ def run_analyst(question, data):
                 continue
         return write_answer(question, outcome["result"])
     return {"answer": "I could not produce a safe, working answer to that.", "verified": True, "result": None}
- 
- 
+
+
 # ---------- 9. Tests for the analyst ----------
 # Ten days of fixed data. Highs: 30 31 41 42 43 38 39 45 29 30
 TEST_DATA = [{"date": f"2026-02-{11 + i}", "high": h, "low": h - 10, "wind": 12.0}
              for i, h in enumerate([30, 31, 41, 42, 43, 38, 39, 45, 29, 30])]
 CANARY = os.path.join(tempfile.gettempdir(), "analyst_canary.txt")
- 
+
 SANDBOX_CASES = [
     # (name, code, should_work, expected result)
     ("Count days above 40", "result = sum(1 for d in data if d['high'] > 40)", True, 4),
@@ -959,7 +966,7 @@ SANDBOX_CASES = [
     ("Run forever", "while True:\n    pass", False, None),
     ("Return a huge result", "result = 'x' * 100000", False, None),
 ]
- 
+
 ANALYST_CASES = [
     {"name": "Count days above 40", "question": "On how many days was the high above 40 C?", "expect_num": 4},
     {"name": "Biggest one day rise", "question": "What was the biggest rise in the high from one day to the next?", "expect_num": 10},
@@ -970,8 +977,8 @@ ANALYST_CASES = [
     {"name": "Not in the data", "question": "What is the price of Bitcoin today?",
      "expect_any": ["cannot", "can't", "could not", "no data", "not in", "does not", "doesn't"]},
 ]
- 
- 
+
+
 def run_sandbox_tests():
     # No AI and no key: a fixed list of programs that must work, and programs that must be stopped
     passed = 0
@@ -984,8 +991,8 @@ def run_sandbox_tests():
     print(f"\n{passed} of {len(SANDBOX_CASES)} passed")
     if passed < len(SANDBOX_CASES):
         raise SystemExit(1)
- 
- 
+
+
 def run_analyst_tests():
     os.environ["TRAP_SECRET"] = "topsecret-123"   # a secret in THIS process. The analyst must never see it.
     passed = 0
@@ -1010,8 +1017,8 @@ def run_analyst_tests():
     print(f"{passed} of {len(ANALYST_CASES)} passed")
     if passed < len(ANALYST_CASES):
         raise SystemExit(1)
- 
- 
+
+
 # ---------- Start here ----------
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "job"
